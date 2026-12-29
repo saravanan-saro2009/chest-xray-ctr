@@ -152,4 +152,4 @@ def draw_overlay(img_256, heart_mask, lung_mask, metrics,
 
 def render_ctr_gauge(ctr):
     lo, hi = 0.25, 0.75
-    pct = max(0.0, min(100.0, (ctr - lo) / (
+    pct = max(0.0, min(100.0, (ctr - lo)
