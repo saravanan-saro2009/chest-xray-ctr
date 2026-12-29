@@ -19,6 +19,18 @@ MODEL_PATH = os.path.join(os.path.dirname(__file__), "best_unet_resnet34.pth")
 MODEL_URL = "https://github.com/saravanan-saro2009/chest-xray-ctr/releases/download/v1.0/best_unet_resnet34.pth"
 IMG_SIZE = 256
 
+# ---------- Sidebar Controls (Feature 2) ----------
+with st.sidebar:
+    st.header("Display & Model Controls")
+    show_lungs   = st.checkbox("Show lung outlines", value=True)
+    show_heart   = st.checkbox("Show heart outline", value=True)
+    show_lines   = st.checkbox("Show midline & A / B / C lines", value=True)
+    show_fill    = st.checkbox("Fill masks (semi-transparent)", value=False)
+    fill_opacity = st.slider("Mask fill opacity", 0.10, 0.60, 0.25, 0.05, disabled=not show_fill)
+    st.divider()
+    threshold    = st.slider("Segmentation threshold", 0.30, 0.70, 0.50, 0.05)
+    st.caption("Default is **0.50**. Lower = slightly larger masks; higher = stricter masks.")
+
 @st.cache_resource
 def load_model():
     if not os.path.exists(MODEL_PATH):
@@ -70,11 +82,9 @@ def compute_cardiometrics(heart_mask, lung_mask):
     thoracic_width = l_max - l_min + 1
     ctr = heart_width / thoracic_width
 
-    # Classical PA X-ray midline breakdown:
-    # viewer's left = patient's right (A), viewer's right = patient's left (B)
     mid_x = int(round((l_min + l_max) / 2.0))
-    dist_a = max(0, mid_x - h_min)  # patient's right heart extension
-    dist_b = max(0, h_max - mid_x)  # patient's left heart extension
+    dist_a = max(0, mid_x - h_min)
+    dist_b = max(0, h_max - mid_x)
 
     _, h_row, hx1, hx2 = widest_row(heart_mask)
     _, t_row, tx1, tx2 = widest_row(lung_mask)
@@ -84,7 +94,6 @@ def compute_cardiometrics(heart_mask, lung_mask):
     heart_area = int(heart_mask.sum())
     area_ratio = heart_area / thoracic_area if thoracic_area > 0 else 0.0
 
-    # Rows for drawing A and B segments
     hy_all, hx_all = np.where(heart_mask)
     a_y = int(hy_all[np.argmin(hx_all)])
     b_y = int(hy_all[np.argmax(hx_all)])
@@ -106,35 +115,42 @@ def compute_cardiometrics(heart_mask, lung_mask):
         "t_line": (tx1, tx2, t_row),
     }
 
-def draw_dashed_vline(img, x, color, dash=6, gap=4, thickness=1):
+def draw_dashed_vline(img, x, color, dash=5, gap=4, thickness=1):
     h = img.shape[0]
     for y in range(0, h, dash + gap):
         cv2.line(img, (x, y), (x, min(y + dash, h - 1)), color, thickness)
 
-def draw_overlay(img_256, heart_mask, lung_mask, metrics):
-    rgb = cv2.cvtColor(img_256, cv2.COLOR_GRAY2RGB)
-    lung_cnts, _ = cv2.findContours(lung_mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    heart_cnts, _ = cv2.findContours(heart_mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    cv2.drawContours(rgb, lung_cnts, -1, (0, 220, 90), 1)
-    cv2.drawContours(rgb, heart_cnts, -1, (255, 60, 60), 1)
+def draw_overlay(img_256, heart_mask, lung_mask, metrics,
+                 show_lungs=True, show_heart=True, show_lines=True,
+                 show_fill=False, fill_opacity=0.25):
+    rgb = cv2.cvtColor(img_256, cv2.COLOR_GRAY2RGB).astype(np.float32)
 
-    # Vertical thoracic midline (cyan dashed)
-    draw_dashed_vline(rgb, metrics["mid_x"], (0, 220, 255), dash=5, gap=4, thickness=1)
+    if show_fill:
+        if show_lungs:
+            rgb[lung_mask] = (1 - fill_opacity) * rgb[lung_mask] + fill_opacity * np.array([0, 220, 90])
+        if show_heart:
+            rgb[heart_mask] = (1 - fill_opacity) * rgb[heart_mask] + fill_opacity * np.array([255, 60, 60])
 
-    # Thoracic width C (lime)
-    tx1, tx2, ty = metrics["t_line"]
-    cv2.line(rgb, (tx1, ty), (tx2, ty), (0, 255, 120), 2)
+    rgb = np.clip(rgb, 0, 255).astype(np.uint8)
 
-    # Heart extensions A (orange) and B (yellow)
-    ax1, ax2, ay = metrics["a_line"]
-    bx1, bx2, by = metrics["b_line"]
-    cv2.line(rgb, (ax1, ay), (ax2, ay), (255, 150, 0), 2)
-    cv2.line(rgb, (bx1, by), (bx2, by), (255, 230, 0), 2)
+    if show_lungs:
+        lung_cnts, _ = cv2.findContours(lung_mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(rgb, lung_cnts, -1, (0, 220, 90), 1)
+    if show_heart:
+        heart_cnts, _ = cv2.findContours(heart_mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(rgb, heart_cnts, -1, (255, 60, 60), 1)
+    if show_lines:
+        draw_dashed_vline(rgb, metrics["mid_x"], (0, 220, 255), dash=5, gap=4, thickness=1)
+        tx1, tx2, ty = metrics["t_line"]
+        cv2.line(rgb, (tx1, ty), (tx2, ty), (0, 255, 120), 2)
+        ax1, ax2, ay = metrics["a_line"]
+        bx1, bx2, by = metrics["b_line"]
+        cv2.line(rgb, (ax1, ay), (ax2, ay), (255, 150, 0), 2)
+        cv2.line(rgb, (bx1, by), (bx2, by), (255, 230, 0), 2)
 
     return cv2.resize(rgb, (512, 512), interpolation=cv2.INTER_NEAREST)
 
 def render_ctr_gauge(ctr):
-    # Map CTR [0.25, 0.75] -> [0%, 100%]
     lo, hi = 0.25, 0.75
     pct = max(0.0, min(100.0, (ctr - lo) / (hi - lo) * 100.0))
     marker_color = "#ff5c5c" if ctr > 0.5 else "#2ecc71"
@@ -166,14 +182,17 @@ if uploaded is not None:
     with torch.no_grad():
         probs = torch.sigmoid(model(inp))[0].cpu().numpy()
 
-    heart_mask = keep_largest_components(probs[0] > 0.5, k=1)
-    lung_mask = keep_largest_components(probs[1] > 0.5, k=2)
+    heart_mask = keep_largest_components(probs[0] > threshold, k=1)
+    lung_mask = keep_largest_components(probs[1] > threshold, k=2)
     metrics = compute_cardiometrics(heart_mask, lung_mask)
 
     if metrics is None:
-        st.error("Could not detect heart or lungs clearly. Please try a clearer frontal chest X-ray.")
+        st.error("Could not detect heart or lungs clearly. Try adjusting the threshold in the sidebar or uploading a clearer frontal chest X-ray.")
     else:
-        overlay = draw_overlay(img_256, heart_mask, lung_mask, metrics)
+        overlay = draw_overlay(img_256, heart_mask, lung_mask, metrics,
+                               show_lungs=show_lungs, show_heart=show_heart,
+                               show_lines=show_lines, show_fill=show_fill,
+                               fill_opacity=fill_opacity)
         col1, col2 = st.columns(2)
         with col1:
             st.subheader("Original (padded square)")
@@ -198,10 +217,8 @@ if uploaded is not None:
         m2.markdown(card.format(label="Heart Area / Thoracic Area", val=f"{metrics['area_ratio']:.3f}"), unsafe_allow_html=True)
         m3.markdown(card.format(label="Screen Result (CTR > 0.50)", val=metrics["flag"]), unsafe_allow_html=True)
 
-        # Feature 1: Visual CTR Gauge Bar
         render_ctr_gauge(metrics["ctr"])
 
-        # Classical (A + B) / C Breakdown
         b1, b2, b3 = st.columns(3)
         small_card = """
         <div style="background:#161920;padding:10px;border-radius:8px;border:1px solid #2b2f38;text-align:center;">
@@ -219,7 +236,7 @@ if uploaded is not None:
             st.success(f"**Normal range** — CTR is **{metrics['ctr']:.3f}** (at or below the 0.50 threshold).")
 
         st.caption(
-            f"Measured on 256×256 padded image — Heart width: {metrics['heart_width']} px | "
+            f"Threshold: {threshold:.2f} | Measured on 256×256 padded image — Heart width: {metrics['heart_width']} px | "
             f"A + B: {metrics['dist_a'] + metrics['dist_b']} px | "
             f"Thoracic width (C): {metrics['thoracic_width']} px | "
             f"Heart area: {metrics['heart_area']} px² | "
