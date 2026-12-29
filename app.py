@@ -15,6 +15,7 @@ st.warning(
 )
 
 MODEL_PATH = os.path.join(os.path.dirname(__file__), "best_unet_resnet34.pth")
+MODEL_URL = "https://github.com/saravanan-saro2009/chest-xray-ctr/releases/download/v1.0/best_unet_resnet34.pth"
 IMG_SIZE = 256
 
 @st.cache_resource
@@ -92,8 +93,9 @@ def draw_overlay(img_256, heart_mask, lung_mask, metrics):
     return cv2.resize(rgb, (512, 512), interpolation=cv2.INTER_NEAREST)
 
 if not os.path.exists(MODEL_PATH):
-    st.error(f"Model file not found: `{MODEL_PATH}`.")
-    st.stop()
+    import urllib.request
+    with st.spinner("Downloading trained model (93.4 MB)... please wait"):
+        urllib.request.urlretrieve(MODEL_URL, MODEL_PATH)
 
 model, device = load_model()
 uploaded = st.file_uploader("Upload a PA chest X-ray image (PNG / JPG)", type=["png", "jpg", "jpeg"])
