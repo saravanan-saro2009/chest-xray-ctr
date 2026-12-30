@@ -3,6 +3,7 @@ import os
 import urllib.request
 import cv2
 import numpy as np
+import pandas as pd
 from PIL import Image
 import streamlit as st
 import torch
@@ -150,6 +151,23 @@ def compute_cardiometrics(heart_mask, lung_mask):
     }
 
 
+def predict_masks(file_obj, model, device, thresh):
+    orig_gray = np.array(Image.open(file_obj).convert("L"))
+    padded = pad_to_square(orig_gray, 0)
+    img_256 = cv2.resize(padded, (IMG_SIZE, IMG_SIZE), interpolation=cv2.INTER_AREA)
+    inp = (
+        torch.from_numpy(img_256.astype(np.float32) / 255.0)
+        .unsqueeze(0)
+        .unsqueeze(0)
+        .to(device)
+    )
+    with torch.no_grad():
+        probs = torch.sigmoid(model(inp))[0].cpu().numpy()
+    heart_mask = keep_largest_components(probs[0] > thresh, k=1)
+    lung_mask = keep_largest_components(probs[1] > thresh, k=2)
+    return img_256, heart_mask, lung_mask
+
+
 def draw_dashed_vline(img, x, color, dash=5, gap=4, thickness=1):
     h = img.shape[0]
     for y in range(0, h, dash + gap):
@@ -241,30 +259,22 @@ def metric_card(label, val, color="#fff", bg="#1e222a", border="#333", size=24):
 
 
 # ---------- Tabs ----------
-tab_analyze, tab_about = st.tabs(["Analyze X-Ray", "Model & Results"])
+tab_analyze, tab_batch, tab_about = st.tabs(
+    ["Analyze X-Ray", "Batch Analysis", "Model & Results"]
+)
 
+model, device = load_model()
+
+# --- Tab 1: Single X-Ray Analysis ---
 with tab_analyze:
-    model, device = load_model()
     uploaded = st.file_uploader(
-        "Upload a PA chest X-ray image (PNG / JPG)", type=["png", "jpg", "jpeg"]
+        "Upload a PA chest X-ray image (PNG / JPG)",
+        type=["png", "jpg", "jpeg"],
+        key="single_upload",
     )
 
     if uploaded is not None:
-        orig_gray = np.array(Image.open(uploaded).convert("L"))
-        padded = pad_to_square(orig_gray, 0)
-        img_256 = cv2.resize(padded, (IMG_SIZE, IMG_SIZE), interpolation=cv2.INTER_AREA)
-
-        inp = (
-            torch.from_numpy(img_256.astype(np.float32) / 255.0)
-            .unsqueeze(0)
-            .unsqueeze(0)
-            .to(device)
-        )
-        with torch.no_grad():
-            probs = torch.sigmoid(model(inp))[0].cpu().numpy()
-
-        heart_mask = keep_largest_components(probs[0] > threshold, k=1)
-        lung_mask = keep_largest_components(probs[1] > threshold, k=2)
+        img_256, heart_mask, lung_mask = predict_masks(uploaded, model, device, threshold)
         metrics = compute_cardiometrics(heart_mask, lung_mask)
 
         if metrics is None:
@@ -359,6 +369,69 @@ with tab_analyze:
                 mime="image/png",
             )
 
+# --- Tab 2: Batch Upload & CSV Export (Feature 4) ---
+with tab_batch:
+    st.subheader("Batch Chest X-Ray Analysis")
+    st.write("Upload multiple PA chest X-rays to measure all of them at once and export a CSV summary.")
+    batch_files = st.file_uploader(
+        "Upload multiple X-ray images (PNG / JPG)",
+        type=["png", "jpg", "jpeg"],
+        accept_multiple_files=True,
+        key="batch_upload",
+    )
+
+    if batch_files:
+        progress = st.progress(0)
+        rows = []
+        for idx, bf in enumerate(batch_files):
+            _, h_mask, l_mask = predict_masks(bf, model, device, threshold)
+            m = compute_cardiometrics(h_mask, l_mask)
+            if m is not None:
+                rows.append({
+                    "File": bf.name,
+                    "Right Heart A (px)": m["dist_a"],
+                    "Left Heart B (px)": m["dist_b"],
+                    "Heart Width (px)": m["heart_width"],
+                    "Thoracic Width C (px)": m["thoracic_width"],
+                    "CTR": round(m["ctr"], 4),
+                    "Area Ratio": round(m["area_ratio"], 4),
+                    "Result": m["flag"],
+                })
+            else:
+                rows.append({
+                    "File": bf.name,
+                    "Right Heart A (px)": None,
+                    "Left Heart B (px)": None,
+                    "Heart Width (px)": None,
+                    "Thoracic Width C (px)": None,
+                    "CTR": None,
+                    "Area Ratio": None,
+                    "Result": "Detection failed",
+                })
+            progress.progress((idx + 1) / len(batch_files))
+
+        df = pd.DataFrame(rows)
+        valid_df = df.dropna(subset=["CTR"])
+
+        s1, s2, s3, s4 = st.columns(4)
+        s1.markdown(metric_card("Total Uploaded", str(len(df)), "#fff", "#161920", "#2b2f38", 20), unsafe_allow_html=True)
+        s2.markdown(metric_card("Normal (<=0.50)", str((valid_df["CTR"] <= 0.5).sum()), "#2ecc71", "#161920", "#2b2f38", 20), unsafe_allow_html=True)
+        s3.markdown(metric_card("Possible Cardiomegaly", str((valid_df["CTR"] > 0.5).sum()), "#ff5c5c", "#161920", "#2b2f38", 20), unsafe_allow_html=True)
+        avg_ctr = f"{valid_df['CTR'].mean():.3f}" if len(valid_df) > 0 else "—"
+        s4.markdown(metric_card("Average CTR", avg_ctr, "#38bdf8", "#161920", "#2b2f38", 20), unsafe_allow_html=True)
+
+        st.write("")
+        st.dataframe(df, use_container_width=True, hide_index=True)
+
+        csv_bytes = df.to_csv(index=False).encode("utf-8")
+        st.download_button(
+            "Download Batch Results (CSV)",
+            csv_bytes,
+            file_name="batch_cardiometric_results.csv",
+            mime="text/csv",
+        )
+
+# --- Tab 3: Model Performance & About ---
 with tab_about:
     st.subheader("Measured Test-Set Performance (21 Unseen X-Rays)")
     r1, r2, r3 = st.columns(3)
