@@ -1,10 +1,11 @@
 import io
 import os
 import urllib.request
+from datetime import datetime
 import cv2
 import numpy as np
 import pandas as pd
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 import streamlit as st
 import torch
 import segmentation_models_pytorch as smp
@@ -221,259 +222,56 @@ def draw_overlay(
     return cv2.resize(rgb, (512, 512), interpolation=cv2.INTER_NEAREST)
 
 
-def render_ctr_gauge(ctr):
-    lo = 0.25
-    hi = 0.75
-    raw_pct = (ctr - lo) / (hi - lo) * 100.0
-    pct = max(0.0, min(100.0, raw_pct))
-    marker_color = "#ff5c5c" if ctr > 0.5 else "#2ecc71"
-    st.markdown(
-        f"""
-    <div style="margin:16px 0 8px 0;">
-      <div style="font-size:13px;color:#ccc;margin-bottom:6px;">
-        CTR Gauge (0.50 clinical screening threshold)
-      </div>
-      <div style="position:relative;height:18px;border-radius:9px;
-                  background:linear-gradient(90deg, #1f9d55 0%, #2ecc71 49.5%, #e74c3c 50.5%, #b91c1c 100%);
-                  border:1px solid #444;">
-        <div style="position:absolute;left:50%;top:-4px;bottom:-4px;width:2px;background:#fff;opacity:0.9;"></div>
-        <div style="position:absolute;left:calc({pct:.1f}% - 7px);top:-4px;width:14px;height:26px;
-                    background:{marker_color};border:2px solid #fff;border-radius:4px;"></div>
-      </div>
-      <div style="display:flex;justify-content:space-between;font-size:11px;color:#999;margin-top:4px;">
-        <span>0.25</span><span>0.50 (Threshold)</span><span>0.75</span>
-      </div>
-    </div>
-    """,
-        unsafe_allow_html=True,
+def get_font(size):
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def build_pdf_report(img_256, overlay_rgb, metrics, filename, case_id, thresh):
+    W, H = 1240, 1754
+    page = Image.new("RGB", (W, H), (255, 255, 255))
+    draw = ImageDraw.Draw(page)
+
+    f_title = get_font(34)
+    f_sub = get_font(20)
+    f_h2 = get_font(24)
+    f_body = get_font(20)
+    f_small = get_font(16)
+
+    # Header band
+    draw.rectangle([0, 0, W, 130], fill=(22, 32, 48))
+    draw.text((50, 28), "Cardiometric Coefficient Analysis Report", fill=(255, 255, 255), font=f_title)
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M")
+    ref = case_id.strip() if case_id.strip() else "Not specified"
+    draw.text((50, 82), f"Case ID: {ref}   |   File: {filename}   |   Generated: {ts}", fill=(200, 210, 225), font=f_small)
+
+    # Disclaimer strip
+    draw.rectangle([50, 155, W - 50, 210], fill=(255, 244, 214), outline=(220, 170, 50), width=2)
+    draw.text(
+        (70, 172),
+        "DISCLAIMER: For educational & research use only — NOT for medical diagnosis.",
+        fill=(120, 75, 0),
+        font=f_body,
     )
 
-
-def metric_card(label, val, color="#fff", bg="#1e222a", border="#333", size=24):
-    return f"""
-    <div style="background:{bg};padding:14px;border-radius:10px;border:1px solid {border};text-align:center;">
-      <div style="color:#aaa;font-size:13px;">{label}</div>
-      <div style="color:{color};font-size:{size}px;font-weight:700;margin-top:4px;">{val}</div>
-    </div>
-    """
-
-
-# ---------- Tabs ----------
-tab_analyze, tab_batch, tab_about = st.tabs(
-    ["Analyze X-Ray", "Batch Analysis", "Model & Results"]
-)
-
-model, device = load_model()
-
-# --- Tab 1: Single X-Ray Analysis ---
-with tab_analyze:
-    uploaded = st.file_uploader(
-        "Upload a PA chest X-ray image (PNG / JPG)",
-        type=["png", "jpg", "jpeg"],
-        key="single_upload",
+    # Side-by-side images
+    orig_pil = Image.fromarray(cv2.resize(img_256, (500, 500), interpolation=cv2.INTER_AREA)).convert("RGB")
+    ov_pil = Image.fromarray(cv2.resize(overlay_rgb, (500, 500), interpolation=cv2.INTER_NEAREST))
+    draw.text((60, 240), "Original Chest X-Ray (Padded Square)", fill=(30, 30, 30), font=f_h2)
+    draw.text((630, 240), "Predicted Outlines & Midline (A / B / C)", fill=(30, 30, 30), font=f_h2)
+    page.paste(orig_pil, (60, 280))
+    page.paste(ov_pil, (630, 280))
+    draw.rectangle([60, 280, 560, 780], outline=(180, 180, 180), width=2)
+    draw.rectangle([630, 280, 1130, 780], outline=(180, 180, 180), width=2)
+    draw.text(
+        (630, 790),
+        "Cyan: Midline | Orange: Right (A) | Yellow: Left (B) | Green: Lungs & C",
+        fill=(90, 90, 90),
+        font=f_small,
     )
 
-    if uploaded is not None:
-        img_256, heart_mask, lung_mask = predict_masks(uploaded, model, device, threshold)
-        metrics = compute_cardiometrics(heart_mask, lung_mask)
-
-        if metrics is None:
-            st.error(
-                "Could not detect heart or lungs clearly. Try adjusting the threshold "
-                "in the sidebar or uploading a clearer frontal chest X-ray."
-            )
-        else:
-            overlay = draw_overlay(
-                img_256,
-                heart_mask,
-                lung_mask,
-                metrics,
-                show_lungs=show_lungs,
-                show_heart=show_heart,
-                show_lines=show_lines,
-                show_fill=show_fill,
-                fill_opacity=fill_opacity,
-            )
-            col1, col2 = st.columns(2)
-            with col1:
-                st.subheader("Original (padded square)")
-                st.image(
-                    cv2.resize(img_256, (512, 512), interpolation=cv2.INTER_AREA),
-                    use_container_width=True,
-                )
-            with col2:
-                st.subheader("Predicted Outlines & Midline")
-                st.image(
-                    overlay,
-                    use_container_width=True,
-                    caption="Cyan: Midline | Orange: Right (A) | Yellow: Left (B) | Green: Lungs & Thoracic (C)",
-                )
-
-            st.divider()
-            m1, m2, m3 = st.columns(3)
-            m1.markdown(
-                metric_card("CTR (Heart / Thoracic Width)", f"{metrics['ctr']:.3f}"),
-                unsafe_allow_html=True,
-            )
-            m2.markdown(
-                metric_card("Heart Area / Thoracic Area", f"{metrics['area_ratio']:.3f}"),
-                unsafe_allow_html=True,
-            )
-            m3.markdown(
-                metric_card("Screen Result (CTR > 0.50)", metrics["flag"]),
-                unsafe_allow_html=True,
-            )
-
-            render_ctr_gauge(metrics["ctr"])
-
-            b1, b2, b3 = st.columns(3)
-            b1.markdown(
-                metric_card("Right Heart (A)", f"{metrics['dist_a']} px", "#ff9600", "#161920", "#2b2f38", 18),
-                unsafe_allow_html=True,
-            )
-            b2.markdown(
-                metric_card("Left Heart (B)", f"{metrics['dist_b']} px", "#ffe600", "#161920", "#2b2f38", 18),
-                unsafe_allow_html=True,
-            )
-            b3.markdown(
-                metric_card("Thoracic Width (C)", f"{metrics['thoracic_width']} px", "#00ff78", "#161920", "#2b2f38", 18),
-                unsafe_allow_html=True,
-            )
-
-            if metrics["ctr"] > 0.5:
-                st.error(
-                    f"**Possible Cardiomegaly** — CTR is **{metrics['ctr']:.3f}** "
-                    "(above the 0.50 threshold)."
-                )
-            else:
-                st.success(
-                    f"**Normal range** — CTR is **{metrics['ctr']:.3f}** "
-                    "(at or below the 0.50 threshold)."
-                )
-
-            st.caption(
-                f"Threshold: {threshold:.2f} | Measured on 256×256 padded image — "
-                f"Heart width: {metrics['heart_width']} px | "
-                f"A + B: {metrics['dist_a'] + metrics['dist_b']} px | "
-                f"Thoracic width (C): {metrics['thoracic_width']} px | "
-                f"Heart area: {metrics['heart_area']} px² | "
-                f"Thoracic area: {metrics['thoracic_area']} px²"
-            )
-
-            buf = io.BytesIO()
-            Image.fromarray(overlay).save(buf, format="PNG")
-            st.download_button(
-                "Download Annotated Image (PNG)",
-                buf.getvalue(),
-                file_name="cardiometric_result.png",
-                mime="image/png",
-            )
-
-# --- Tab 2: Batch Upload & CSV Export (Feature 4) ---
-with tab_batch:
-    st.subheader("Batch Chest X-Ray Analysis")
-    st.write("Upload multiple PA chest X-rays to measure all of them at once and export a CSV summary.")
-    batch_files = st.file_uploader(
-        "Upload multiple X-ray images (PNG / JPG)",
-        type=["png", "jpg", "jpeg"],
-        accept_multiple_files=True,
-        key="batch_upload",
-    )
-
-    if batch_files:
-        progress = st.progress(0)
-        rows = []
-        for idx, bf in enumerate(batch_files):
-            _, h_mask, l_mask = predict_masks(bf, model, device, threshold)
-            m = compute_cardiometrics(h_mask, l_mask)
-            if m is not None:
-                rows.append({
-                    "File": bf.name,
-                    "Right Heart A (px)": m["dist_a"],
-                    "Left Heart B (px)": m["dist_b"],
-                    "Heart Width (px)": m["heart_width"],
-                    "Thoracic Width C (px)": m["thoracic_width"],
-                    "CTR": round(m["ctr"], 4),
-                    "Area Ratio": round(m["area_ratio"], 4),
-                    "Result": m["flag"],
-                })
-            else:
-                rows.append({
-                    "File": bf.name,
-                    "Right Heart A (px)": None,
-                    "Left Heart B (px)": None,
-                    "Heart Width (px)": None,
-                    "Thoracic Width C (px)": None,
-                    "CTR": None,
-                    "Area Ratio": None,
-                    "Result": "Detection failed",
-                })
-            progress.progress((idx + 1) / len(batch_files))
-
-        df = pd.DataFrame(rows)
-        valid_df = df.dropna(subset=["CTR"])
-
-        s1, s2, s3, s4 = st.columns(4)
-        s1.markdown(metric_card("Total Uploaded", str(len(df)), "#fff", "#161920", "#2b2f38", 20), unsafe_allow_html=True)
-        s2.markdown(metric_card("Normal (<=0.50)", str((valid_df["CTR"] <= 0.5).sum()), "#2ecc71", "#161920", "#2b2f38", 20), unsafe_allow_html=True)
-        s3.markdown(metric_card("Possible Cardiomegaly", str((valid_df["CTR"] > 0.5).sum()), "#ff5c5c", "#161920", "#2b2f38", 20), unsafe_allow_html=True)
-        avg_ctr = f"{valid_df['CTR'].mean():.3f}" if len(valid_df) > 0 else "—"
-        s4.markdown(metric_card("Average CTR", avg_ctr, "#38bdf8", "#161920", "#2b2f38", 20), unsafe_allow_html=True)
-
-        st.write("")
-        st.dataframe(df, use_container_width=True, hide_index=True)
-
-        csv_bytes = df.to_csv(index=False).encode("utf-8")
-        st.download_button(
-            "Download Batch Results (CSV)",
-            csv_bytes,
-            file_name="batch_cardiometric_results.csv",
-            mime="text/csv",
-        )
-
-# --- Tab 3: Model Performance & About ---
-with tab_about:
-    st.subheader("Measured Test-Set Performance (21 Unseen X-Rays)")
-    r1, r2, r3 = st.columns(3)
-    r1.markdown(
-        metric_card("Heart Dice (Test)", "0.9399 ± 0.0299", "#ff6b6b", "#161920", "#2b2f38", 20),
-        unsafe_allow_html=True,
-    )
-    r2.markdown(
-        metric_card("Lungs Dice (Test)", "0.9774 ± 0.0078", "#00ff78", "#161920", "#2b2f38", 20),
-        unsafe_allow_html=True,
-    )
-    r3.markdown(
-        metric_card(">0.50 Agreement", "21 / 21 (100%)", "#38bdf8", "#161920", "#2b2f38", 20),
-        unsafe_allow_html=True,
-    )
-
-    st.write("")
-    r4, r5, r6 = st.columns(3)
-    r4.markdown(
-        metric_card("CTR MAE", "0.0084", "#fff", "#161920", "#2b2f38", 20),
-        unsafe_allow_html=True,
-    )
-    r5.markdown(
-        metric_card("CTR Correlation (r)", "0.9809", "#fff", "#161920", "#2b2f38", 20),
-        unsafe_allow_html=True,
-    )
-    r6.markdown(
-        metric_card("Area Ratio MAE", "0.0141", "#fff", "#161920", "#2b2f38", 20),
-        unsafe_allow_html=True,
-    )
-
-    st.divider()
-    st.subheader("Project Details")
-    st.markdown(
-        """
-- **Model:** U-Net (`segmentation-models-pytorch`) with a `resnet34` ImageNet-pretrained encoder, 1 grayscale input channel, and 2 multi-label output channels (heart and lungs).
-- **Training:** Multi-label Dice loss, light augmentation (flip, small rotation/shift/scale, mild brightness/contrast), 40 epochs on a T4 GPU. Best validation checkpoint saved at **Epoch 32** (**Heart Dice `0.9410`**, **Lungs Dice `0.9781`**, **Mean Dice `0.9595`**).
-- **Preprocessing:** Images and masks are padded to a square with black borders (no stretching) and resized to **256×256** so aspect ratio and CTR are preserved.
-- **Formulas:**
-  - **CTR** = widest heart width ÷ widest thoracic width (from lung masks). Classical midline view: **`(A + B) / C`**. Above **0.50** flags possible cardiomegaly.
-  - **Heart Area / Thoracic Area** = heart mask pixels ÷ row-by-row outer left-to-right lung envelope pixels (includes the mediastinum between lungs).
-- **Dataset:** **138 PA chest X-rays** from the **Montgomery County CXR Set** (U.S. National Library of Medicine) paired with **PhysioNet** heart segmentation masks (`mgmy_masks`). Fixed stratified split: **96 train / 21 validation / 21 test**.
-- **Limitation:** Built strictly for **college project, educational, and research purposes — NOT for medical diagnosis.**
-        """
-    )
+    # Summary banner
+    is_high = metrics["ctr"] > 0.5
+    banner_bg = (254, 22
