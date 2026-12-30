@@ -1,10 +1,11 @@
 import io
 import os
 import urllib.request
+from datetime import datetime
 import cv2
 import numpy as np
 import pandas as pd
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 import streamlit as st
 import torch
 import segmentation_models_pytorch as smp
@@ -21,11 +22,23 @@ st.warning(
     "for clinical decisions."
 )
 
-MODEL_PATH = os.path.join(os.path.dirname(__file__), "best_unet_resnet34.pth")
+BASE_DIR = os.path.dirname(__file__)
+MODEL_PATH = os.path.join(BASE_DIR, "best_unet_resnet34.pth")
+TEST_CSV_PATH = os.path.join(BASE_DIR, "test_results.csv")
 MODEL_URL = (
     "https://github.com/saravanan-saro2009/chest-xray-ctr/"
     "releases/download/v1.0/best_unet_resnet34.pth"
 )
+SAMPLE_URLS = {
+    "MCUCXR_0001_0.png": (
+        "https://data.lhncbc.nlm.nih.gov/public/Tuberculosis-Chest-X-ray-Datasets/"
+        "Montgomery-County-CXR-Set/MontgomerySet/CXR_png/MCUCXR_0001_0.png"
+    ),
+    "MCUCXR_0140_1.png": (
+        "https://data.lhncbc.nlm.nih.gov/public/Tuberculosis-Chest-X-ray-Datasets/"
+        "Montgomery-County-CXR-Set/MontgomerySet/CXR_png/MCUCXR_0140_1.png"
+    ),
+}
 IMG_SIZE = 256
 
 # ---------- Sidebar Controls ----------
@@ -38,6 +51,7 @@ with st.sidebar:
     fill_opacity = st.slider(
         "Mask fill opacity", 0.10, 0.60, 0.25, 0.05, disabled=not show_fill
     )
+    show_heatmap = st.checkbox("Show confidence heatmaps", value=False)
     st.divider()
     threshold = st.slider("Segmentation threshold", 0.30, 0.70, 0.50, 0.05)
     st.caption(
@@ -60,6 +74,13 @@ def load_model():
     model.load_state_dict(torch.load(MODEL_PATH, map_location=device))
     model.eval()
     return model, device
+
+
+@st.cache_data(show_spinner=False)
+def fetch_sample_bytes(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return resp.read()
 
 
 def pad_to_square(arr, pad_value=0):
@@ -151,8 +172,50 @@ def compute_cardiometrics(heart_mask, lung_mask):
     }
 
 
-def predict_masks(file_obj, model, device, thresh):
-    orig_gray = np.array(Image.open(file_obj).convert("L"))
+def check_image_quality(img_256, lung_mask):
+    warnings = []
+    # Check exposure and contrast inside non-black padded region
+    nz = img_256[img_256 > 5]
+    if nz.size > 100:
+        mean_val = float(nz.mean())
+        std_val = float(nz.std())
+        if std_val < 30.0:
+            warnings.append("Low image contrast — borders may be less sharp.")
+        if mean_val < 55.0:
+            warnings.append("Image appears very dark — check exposure.")
+        elif mean_val > 205.0:
+            warnings.append("Image appears overexposed / washed out.")
+
+    # Check if predicted lungs touch the top/bottom/left/right borders
+    ly, lx = np.where(lung_mask)
+    if len(lx) > 0:
+        margin = 2
+        if (
+            lx.min() <= margin
+            or lx.max() >= IMG_SIZE - 1 - margin
+            or ly.min() <= margin
+            or ly.max() >= IMG_SIZE - 1 - margin
+        ):
+            warnings.append(
+                "Lung mask touches the image border — chest may be slightly cropped."
+            )
+
+        # Check strong left/right lung area asymmetry (possible rotation or effusion)
+        mid_x = int(round((lx.min() + lx.max()) / 2.0))
+        left_area = int(lung_mask[:, :mid_x].sum())
+        right_area = int(lung_mask[:, mid_x:].sum())
+        larger = max(left_area, right_area)
+        smaller = min(left_area, right_area)
+        if larger > 0 and (smaller / larger) < 0.60:
+            warnings.append(
+                "Strong left/right lung area asymmetry detected — patient may be rotated or one lung may be obscured."
+            )
+
+    return warnings
+
+
+def predict_masks(file_or_bytes, model, device, thresh):
+    orig_gray = np.array(Image.open(file_or_bytes).convert("L"))
     padded = pad_to_square(orig_gray, 0)
     img_256 = cv2.resize(padded, (IMG_SIZE, IMG_SIZE), interpolation=cv2.INTER_AREA)
     inp = (
@@ -165,7 +228,20 @@ def predict_masks(file_obj, model, device, thresh):
         probs = torch.sigmoid(model(inp))[0].cpu().numpy()
     heart_mask = keep_largest_components(probs[0] > thresh, k=1)
     lung_mask = keep_largest_components(probs[1] > thresh, k=2)
-    return img_256, heart_mask, lung_mask
+    return img_256, heart_mask, lung_mask, probs
+
+
+def make_heatmap_overlay(img_256, prob_map, alpha=0.50):
+    base = cv2.cvtColor(img_256, cv2.COLOR_GRAY2RGB).astype(np.float32)
+    prob_u8 = np.clip(prob_map * 255.0, 0, 255).astype(np.uint8)
+    heat_bgr = cv2.applyColorMap(prob_u8, cv2.COLORMAP_JET)
+    heat_rgb = cv2.cvtColor(heat_bgr, cv2.COLOR_BGR2RGB).astype(np.float32)
+    blended = (1.0 - alpha) * base + alpha * heat_rgb
+    return cv2.resize(
+        np.clip(blended, 0, 255).astype(np.uint8),
+        (512, 512),
+        interpolation=cv2.INTER_LINEAR,
+    )
 
 
 def draw_dashed_vline(img, x, color, dash=5, gap=4, thickness=1):
@@ -221,6 +297,139 @@ def draw_overlay(
     return cv2.resize(rgb, (512, 512), interpolation=cv2.INTER_NEAREST)
 
 
+def get_font(size):
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def build_pdf_report(img_256, overlay_rgb, metrics, filename, case_id, thresh):
+    W, H = 1240, 1754
+    page = Image.new("RGB", (W, H), (255, 255, 255))
+    draw = ImageDraw.Draw(page)
+
+    f_title = get_font(34)
+    f_h2 = get_font(24)
+    f_body = get_font(20)
+    f_small = get_font(16)
+
+    draw.rectangle([0, 0, W, 130], fill=(22, 32, 48))
+    draw.text(
+        (50, 28),
+        "Cardiometric Coefficient Analysis Report",
+        fill=(255, 255, 255),
+        font=f_title,
+    )
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M")
+    ref = case_id.strip() if case_id.strip() else "Not specified"
+    draw.text(
+        (50, 82),
+        f"Case ID: {ref}   |   File: {filename}   |   Generated: {ts}",
+        fill=(200, 210, 225),
+        font=f_small,
+    )
+
+    draw.rectangle([50, 155, W - 50, 210], fill=(255, 244, 214), outline=(220, 170, 50), width=2)
+    draw.text(
+        (70, 172),
+        "DISCLAIMER: For educational & research use only — NOT for medical diagnosis.",
+        fill=(120, 75, 0),
+        font=f_body,
+    )
+
+    orig_pil = Image.fromarray(
+        cv2.resize(img_256, (500, 500), interpolation=cv2.INTER_AREA)
+    ).convert("RGB")
+    ov_pil = Image.fromarray(
+        cv2.resize(overlay_rgb, (500, 500), interpolation=cv2.INTER_NEAREST)
+    )
+    draw.text((60, 240), "Original Chest X-Ray (Padded Square)", fill=(30, 30, 30), font=f_h2)
+    draw.text((630, 240), "Predicted Outlines & Midline (A / B / C)", fill=(30, 30, 30), font=f_h2)
+    page.paste(orig_pil, (60, 280))
+    page.paste(ov_pil, (630, 280))
+    draw.rectangle([60, 280, 560, 780], outline=(180, 180, 180), width=2)
+    draw.rectangle([630, 280, 1130, 780], outline=(180, 180, 180), width=2)
+    draw.text(
+        (630, 790),
+        "Cyan: Midline | Orange: Right (A) | Yellow: Left (B) | Green: Lungs & C",
+        fill=(90, 90, 90),
+        font=f_small,
+    )
+
+    is_high = metrics["ctr"] > 0.5
+    banner_bg = (254, 226, 226) if is_high else (220, 252, 231)
+    banner_fg = (153, 27, 27) if is_high else (22, 101, 52)
+    draw.rectangle([50, 835, W - 50, 920], fill=banner_bg, outline=banner_fg, width=2)
+    draw.text(
+        (75, 860),
+        f"Result: {metrics['flag']}   |   CTR = {metrics['ctr']:.3f}   (Threshold: 0.50)",
+        fill=banner_fg,
+        font=f_title,
+    )
+
+    gx1, gx2, gy1, gy2 = 60, W - 60, 955, 995
+    mid_gx = (gx1 + gx2) // 2
+    draw.rectangle([gx1, gy1, mid_gx, gy2], fill=(46, 204, 113))
+    draw.rectangle([mid_gx, gy1, gx2, gy2], fill=(231, 76, 60))
+    draw.line([(mid_gx, gy1 - 6), (mid_gx, gy2 + 6)], fill=(20, 20, 20), width=3)
+    pct = max(0.0, min(1.0, (metrics["ctr"] - 0.25) / 0.50))
+    mx = int(gx1 + pct * (gx2 - gx1))
+    draw.rectangle([mx - 7, gy1 - 8, mx + 7, gy2 + 8], fill=(20, 20, 20), outline=(255, 255, 255), width=2)
+    draw.text((gx1, gy2 + 10), "0.25", fill=(80, 80, 80), font=f_small)
+    draw.text((mid_gx - 55, gy2 + 10), "0.50 (Threshold)", fill=(40, 40, 40), font=f_small)
+    draw.text((gx2 - 35, gy2 + 10), "0.75", fill=(80, 80, 80), font=f_small)
+
+    draw.text((55, 1055), "Detailed Measurements (256x256 padded image)", fill=(22, 32, 48), font=f_h2)
+    rows = [
+        ("Cardiothoracic Ratio (CTR)", f"{metrics['ctr']:.4f}"),
+        ("Heart Area / Thoracic Area Ratio", f"{metrics['area_ratio']:.4f}"),
+        ("Right Heart Extension (A)", f"{metrics['dist_a']} px"),
+        ("Left Heart Extension (B)", f"{metrics['dist_b']} px"),
+        ("Heart Width (A + B span)", f"{metrics['heart_width']} px"),
+        ("Thoracic Width (C)", f"{metrics['thoracic_width']} px"),
+        ("Heart Mask Area", f"{metrics['heart_area']} px²"),
+        ("Thoracic Envelope Area", f"{metrics['thoracic_area']} px²"),
+        ("Segmentation Threshold Used", f"{thresh:.2f}"),
+    ]
+    y = 1098
+    for i, (k, v) in enumerate(rows):
+        bg = (245, 247, 250) if i % 2 == 0 else (255, 255, 255)
+        draw.rectangle([55, y, W - 55, y + 46], fill=bg, outline=(220, 224, 230), width=1)
+        draw.text((75, y + 12), k, fill=(40, 40, 40), font=f_body)
+        draw.text((880, y + 12), v, fill=(15, 23, 42), font=f_body)
+        y += 46
+
+    y += 28
+    draw.text((55, y), "Model & Test-Set Benchmark (21 Unseen Montgomery X-Rays)", fill=(22, 32, 48), font=f_h2)
+    y += 38
+    draw.text(
+        (55, y),
+        "ResNet34 U-Net (Dice Loss, Best Epoch 32)  |  Heart Dice: 0.9399  |  Lungs Dice: 0.9774",
+        fill=(60, 60, 60),
+        font=f_small,
+    )
+    y += 26
+    draw.text(
+        (55, y),
+        "CTR MAE: 0.0084  |  CTR Correlation (r): 0.9809  |  >0.50 Agreement: 21/21 (100%)  |  Area Ratio MAE: 0.0141",
+        fill=(60, 60, 60),
+        font=f_small,
+    )
+
+    draw.line([(50, H - 75), (W - 50, H - 75)], fill=(200, 200, 200), width=2)
+    draw.text(
+        (55, H - 55),
+        "Academic College Project  |  Montgomery County CXR + PhysioNet Heart Masks  |  Not for clinical diagnosis",
+        fill=(110, 110, 110),
+        font=f_small,
+    )
+
+    buf = io.BytesIO()
+    page.save(buf, format="PDF", resolution=150.0)
+    return buf.getvalue()
+
+
 def render_ctr_gauge(ctr):
     lo = 0.25
     hi = 0.75
@@ -259,22 +468,58 @@ def metric_card(label, val, color="#fff", bg="#1e222a", border="#333", size=24):
 
 
 # ---------- Tabs ----------
-tab_analyze, tab_batch, tab_about = st.tabs(
-    ["Analyze X-Ray", "Batch Analysis", "Model & Results"]
+tab_analyze, tab_compare, tab_batch, tab_about = st.tabs(
+    ["Analyze X-Ray", "Compare Two X-Rays", "Batch Analysis", "Model & Results"]
 )
 
 model, device = load_model()
 
+if "demo_name" not in st.session_state:
+    st.session_state["demo_name"] = None
+
 # --- Tab 1: Single X-Ray Analysis ---
 with tab_analyze:
-    uploaded = st.file_uploader(
-        "Upload a PA chest X-ray image (PNG / JPG)",
-        type=["png", "jpg", "jpeg"],
-        key="single_upload",
-    )
+    c_up, c_id = st.columns([3, 1])
+    with c_up:
+        uploaded = st.file_uploader(
+            "Upload a PA chest X-ray image (PNG / JPG)",
+            type=["png", "jpg", "jpeg"],
+            key="single_upload",
+        )
+    with c_id:
+        case_id = st.text_input("Case ID (optional)", placeholder="e.g. CASE-001")
 
+    st.caption("Or try a built-in public Montgomery County X-ray with 1 click:")
+    dcol1, dcol2, dcol3 = st.columns([1.2, 1.2, 2])
+    with dcol1:
+        if st.button("Demo 1 (MCUCXR_0001_0)", use_container_width=True):
+            st.session_state["demo_name"] = "MCUCXR_0001_0.png"
+    with dcol2:
+        if st.button("Demo 2 (MCUCXR_0140_1)", use_container_width=True):
+            st.session_state["demo_name"] = "MCUCXR_0140_1.png"
+    with dcol3:
+        if st.session_state["demo_name"] is not None:
+            if st.button("Clear demo"):
+                st.session_state["demo_name"] = None
+
+    active_source = None
+    active_name = None
     if uploaded is not None:
-        img_256, heart_mask, lung_mask = predict_masks(uploaded, model, device, threshold)
+        active_source = uploaded
+        active_name = uploaded.name
+    elif st.session_state["demo_name"] is not None:
+        demo_fn = st.session_state["demo_name"]
+        try:
+            with st.spinner(f"Loading {demo_fn} from NLM..."):
+                active_source = io.BytesIO(fetch_sample_bytes(SAMPLE_URLS[demo_fn]))
+            active_name = demo_fn
+        except Exception as e:
+            st.error(f"Could not fetch demo X-ray: {e}")
+
+    if active_source is not None:
+        img_256, heart_mask, lung_mask, probs = predict_masks(
+            active_source, model, device, threshold
+        )
         metrics = compute_cardiometrics(heart_mask, lung_mask)
 
         if metrics is None:
@@ -283,6 +528,16 @@ with tab_analyze:
                 "in the sidebar or uploading a clearer frontal chest X-ray."
             )
         else:
+            # Feature 8: Automatic Quality Check
+            q_warnings = check_image_quality(img_256, lung_mask)
+            if q_warnings:
+                st.warning(
+                    "**Image Quality Check:**\n"
+                    + "\n".join(f"- {w}" for w in q_warnings)
+                )
+            else:
+                st.info("**Image Quality Check:** Exposure, framing, and lung symmetry look good.")
+
             overlay = draw_overlay(
                 img_256,
                 heart_mask,
@@ -300,6 +555,7 @@ with tab_analyze:
                 st.image(
                     cv2.resize(img_256, (512, 512), interpolation=cv2.INTER_AREA),
                     use_container_width=True,
+                    caption=f"Source: {active_name}",
                 )
             with col2:
                 st.subheader("Predicted Outlines & Midline")
@@ -308,6 +564,23 @@ with tab_analyze:
                     use_container_width=True,
                     caption="Cyan: Midline | Orange: Right (A) | Yellow: Left (B) | Green: Lungs & Thoracic (C)",
                 )
+
+            # Feature 7: Model Confidence Heatmaps
+            if show_heatmap:
+                st.subheader("Model Confidence Heatmaps (Red = High, Blue = Low)")
+                hcol1, hcol2 = st.columns(2)
+                with hcol1:
+                    st.image(
+                        make_heatmap_overlay(img_256, probs[0]),
+                        use_container_width=True,
+                        caption="Heart Probability Map (channel 0)",
+                    )
+                with hcol2:
+                    st.image(
+                        make_heatmap_overlay(img_256, probs[1]),
+                        use_container_width=True,
+                        caption="Lungs Probability Map (channel 1)",
+                    )
 
             st.divider()
             m1, m2, m3 = st.columns(3)
@@ -360,16 +633,111 @@ with tab_analyze:
                 f"Thoracic area: {metrics['thoracic_area']} px²"
             )
 
-            buf = io.BytesIO()
-            Image.fromarray(overlay).save(buf, format="PNG")
-            st.download_button(
-                "Download Annotated Image (PNG)",
-                buf.getvalue(),
-                file_name="cardiometric_result.png",
-                mime="image/png",
+            d1, d2 = st.columns(2)
+            with d1:
+                png_buf = io.BytesIO()
+                Image.fromarray(overlay).save(png_buf, format="PNG")
+                st.download_button(
+                    "Download Annotated Image (PNG)",
+                    png_buf.getvalue(),
+                    file_name="cardiometric_result.png",
+                    mime="image/png",
+                    use_container_width=True,
+                )
+            with d2:
+                pdf_bytes = build_pdf_report(
+                    img_256, overlay, metrics, active_name, case_id, threshold
+                )
+                st.download_button(
+                    "Download Report (PDF)",
+                    pdf_bytes,
+                    file_name="cardiometric_report.pdf",
+                    mime="application/pdf",
+                    use_container_width=True,
+                )
+
+# --- Tab 2: Compare Two X-Rays (Feature 10) ---
+with tab_compare:
+    st.subheader("Side-by-Side Comparison (Before / Follow-Up)")
+    st.write("Upload two chest X-rays to compare CTR, heart area ratio, and changes between them.")
+    u1, u2 = st.columns(2)
+    with u1:
+        file_a = st.file_uploader(
+            "X-Ray 1 (Baseline / Visit 1)",
+            type=["png", "jpg", "jpeg"],
+            key="cmp_1",
+        )
+    with u2:
+        file_b = st.file_uploader(
+            "X-Ray 2 (Follow-Up / Visit 2)",
+            type=["png", "jpg", "jpeg"],
+            key="cmp_2",
+        )
+
+    if file_a is not None and file_b is not None:
+        img_a, ha, la, _ = predict_masks(file_a, model, device, threshold)
+        img_b, hb, lb, _ = predict_masks(file_b, model, device, threshold)
+        ma = compute_cardiometrics(ha, la)
+        mb = compute_cardiometrics(hb, lb)
+
+        if ma is None or mb is None:
+            st.error("Could not detect heart or lungs in one or both X-rays.")
+        else:
+            ov_a = draw_overlay(
+                img_a, ha, la, ma, show_lungs, show_heart, show_lines, show_fill, fill_opacity
+            )
+            ov_b = draw_overlay(
+                img_b, hb, lb, mb, show_lungs, show_heart, show_lines, show_fill, fill_opacity
+            )
+            ic1, ic2 = st.columns(2)
+            with ic1:
+                st.image(
+                    ov_a,
+                    use_container_width=True,
+                    caption=f"Visit 1: {file_a.name} | CTR = {ma['ctr']:.3f} ({ma['flag']})",
+                )
+            with ic2:
+                st.image(
+                    ov_b,
+                    use_container_width=True,
+                    caption=f"Visit 2: {file_b.name} | CTR = {mb['ctr']:.3f} ({mb['flag']})",
+                )
+
+            d_ctr = mb["ctr"] - ma["ctr"]
+            d_area = mb["area_ratio"] - ma["area_ratio"]
+            d_hw = mb["heart_width"] - ma["heart_width"]
+
+            ctr_col = "#ff5c5c" if d_ctr > 0.02 else ("#2ecc71" if d_ctr < -0.02 else "#38bdf8")
+            area_col = "#ff5c5c" if d_area > 0.02 else ("#2ecc71" if d_area < -0.02 else "#38bdf8")
+
+            st.divider()
+            k1, k2, k3 = st.columns(3)
+            k1.markdown(
+                metric_card(
+                    "Change in CTR (Visit 2 - Visit 1)",
+                    f"{ma['ctr']:.3f} -> {mb['ctr']:.3f} ({d_ctr:+.3f})",
+                    ctr_col, "#161920", "#2b2f38", 18,
+                ),
+                unsafe_allow_html=True,
+            )
+            k2.markdown(
+                metric_card(
+                    "Change in Area Ratio",
+                    f"{ma['area_ratio']:.3f} -> {mb['area_ratio']:.3f} ({d_area:+.3f})",
+                    area_col, "#161920", "#2b2f38", 18,
+                ),
+                unsafe_allow_html=True,
+            )
+            k3.markdown(
+                metric_card(
+                    "Change in Heart Width",
+                    f"{ma['heart_width']} -> {mb['heart_width']} px ({d_hw:+d})",
+                    "#fff", "#161920", "#2b2f38", 18,
+                ),
+                unsafe_allow_html=True,
             )
 
-# --- Tab 2: Batch Upload & CSV Export (Feature 4) ---
+# --- Tab 3: Batch Upload & CSV Export ---
 with tab_batch:
     st.subheader("Batch Chest X-Ray Analysis")
     st.write("Upload multiple PA chest X-rays to measure all of them at once and export a CSV summary.")
@@ -384,7 +752,7 @@ with tab_batch:
         progress = st.progress(0)
         rows = []
         for idx, bf in enumerate(batch_files):
-            _, h_mask, l_mask = predict_masks(bf, model, device, threshold)
+            _, h_mask, l_mask, _ = predict_masks(bf, model, device, threshold)
             m = compute_cardiometrics(h_mask, l_mask)
             if m is not None:
                 rows.append({
@@ -431,7 +799,7 @@ with tab_batch:
             mime="text/csv",
         )
 
-# --- Tab 3: Model Performance & About ---
+# --- Tab 4: Model Performance & Interactive Test Explorer (Feature 9) ---
 with tab_about:
     st.subheader("Measured Test-Set Performance (21 Unseen X-Rays)")
     r1, r2, r3 = st.columns(3)
@@ -462,6 +830,30 @@ with tab_about:
         metric_card("Area Ratio MAE", "0.0141", "#fff", "#161920", "#2b2f38", 20),
         unsafe_allow_html=True,
     )
+
+    st.divider()
+    st.subheader("Interactive Test-Set Explorer")
+    test_df = None
+    if os.path.exists(TEST_CSV_PATH):
+        test_df = pd.read_csv(TEST_CSV_PATH)
+        st.caption("Loaded `test_results.csv` automatically from the repository.")
+    else:
+        csv_up = st.file_uploader(
+            "Upload `test_results.csv` (or add it to your GitHub repo to load automatically)",
+            type=["csv"],
+            key="test_csv_upload",
+        )
+        if csv_up is not None:
+            test_df = pd.read_csv(csv_up)
+
+    if test_df is not None and {"true_ctr", "pred_ctr"}.issubset(test_df.columns):
+        st.scatter_chart(
+            test_df,
+            x="true_ctr",
+            y="pred_ctr",
+            color="pred_flag" if "pred_flag" in test_df.columns else None,
+        )
+        st.dataframe(test_df, use_container_width=True, hide_index=True)
 
     st.divider()
     st.subheader("Project Details")
